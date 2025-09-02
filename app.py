@@ -40,4 +40,125 @@ def extract_text(resp) -> str:
     """Prefer resp.output_text; fall back to legacy structure."""
     try:
         return resp.output_text
-    exc
+    except Exception:
+        try:
+            return resp.output[0].content[0].text
+        except Exception:
+            return str(resp)
+
+def extract_json_block(text: str) -> str:
+    """Extract a plausible JSON object from text (removes triple-fenced blocks if present)."""
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.S)
+    if fence:
+        return fence.group(1)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return text[start:end+1]
+    return text
+
+JSON_SCHEMA = {
+    "name": "paises_probables",
+    "schema": {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "minItems": 5,
+                "maxItems": 5,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "pais": {"type": "string"},
+                        "probabilidad": {"type": "number"},
+                        "razon": {"type": "string"}
+                    },
+                    "required": ["pais", "probabilidad", "razon"],
+                    "additionalProperties": False
+                }
+            }
+        },
+        "required": ["items"],
+        "additionalProperties": False
+    },
+    "strict": True
+}
+
+@st.cache_data(show_spinner=False)
+def fetch_items(prompt_text: str, model_name: str, temp: float):
+    """
+    Try structured outputs (response_format + json_schema).
+    If the SDK does not support it (TypeError), request plain JSON and parse it.
+    Returns a list of dicts with keys: pais, probabilidad, razon.
+    """
+    try:
+        resp = client.responses.create(
+            model=model_name,
+            input=prompt_text,
+            temperature=temp,
+            max_output_tokens=500,
+            response_format={"type": "json_schema", "json_schema": JSON_SCHEMA},
+        )
+        data = json.loads(extract_text(resp))
+        items = data.get("items", [])
+        return items
+
+    except TypeError as e:
+        if "response_format" not in str(e):
+            raise
+
+        fallback_prompt = (
+            prompt_text
+            + "\n\nResponde **solo** con un JSON válido con la forma:\n"
+              '{"items":[{"pais":"...","probabilidad":0.0,"razon":"..."}, ... 5 objetos ...]}'
+        )
+        resp = client.responses.create(
+            model=model_name,
+            input=fallback_prompt,
+            temperature=max(0.1, min(temp, 0.5)),
+            max_output_tokens=500,
+        )
+        raw = extract_text(resp)
+        json_text = extract_json_block(raw)
+        data = json.loads(json_text)
+        return data.get("items", [])
+
+submit = st.button("Analizar", type="primary", use_container_width=True)
+
+if submit:
+    first_name = clean_string(first_name)
+    last_name = clean_string(last_name)
+    food = clean_string(food)
+
+    if not first_name or not last_name or not food:
+        st.error("Completa **primer nombre**, **primer apellido** y **comida favorita**.")
+        st.stop()
+
+    user_prompt = build_user_prompt(first_name, last_name, food)
+
+    with st.spinner("🔎 Consultando el modelo y preparando la tabla..."):
+        try:
+            items = fetch_items(user_prompt, model, temperature)
+
+            for it in items:
+                it["probabilidad"] = float(max(0.0, min(1.0, float(it.get("probabilidad", 0)))))
+            items = sorted(items, key=lambda x: x["probabilidad"], reverse=True)
+
+            if not items:
+                st.warning("No obtuve elementos. Prueba de nuevo o reduce la temperatura.")
+                st.stop()
+
+            df = pd.DataFrame(items)
+            df["probabilidad"] = (df["probabilidad"] * 100).round(1).astype(str) + "%"
+
+            st.success("¡Listo! Abajo está la tabla de países más probables.")
+            st.caption("Prompt enviado al modelo:")
+            st.code(user_prompt, language="markdown")
+
+            st.subheader("Resultados")
+            st.dataframe(df, use_container_width=True)
+
+        except json.JSONDecodeError:
+            st.error("La respuesta no fue JSON válido. Intenta de nuevo o actualiza el SDK (`pip install -U openai`).")
+        except Exception as e:
+            st.error(f"Ocurrió un error al consultar el modelo: {e}")
